@@ -1,4 +1,4 @@
 export const environment = {
   production: true,
-  apiBaseUrl: 'https://REPLACE_WITH_RENDER_API_HOST.onrender.com/api'
+  apiBaseUrl: 'https://hotel-app-test-oz2x.onrender.com/api'
 };
