@@ -134,8 +134,8 @@ public async Task<BookingResultDto> CreateBookingAsync(CreateBookingDto dto)
     var sameDayTurnoverWindow = TimeSpan.FromHours(2);
 
     // Normalize incoming DTO times to strip arbitrary timezone/kind conversions
-    var pIn = new DateTime(dto.CheckIn.Ticks, DateTimeKind.Unspecified);
-    var pOut = new DateTime(dto.CheckOut.Ticks, DateTimeKind.Unspecified);
+    var pIn = new DateTime(dto.CheckIn.Ticks, DateTimeKind.Utc);
+    var pOut = new DateTime(dto.CheckOut.Ticks, DateTimeKind.Utc);
 
     bool isProposedShortStay = pIn.Date == pOut.Date && (pOut - pIn) <= sameDayTurnoverWindow;
 
