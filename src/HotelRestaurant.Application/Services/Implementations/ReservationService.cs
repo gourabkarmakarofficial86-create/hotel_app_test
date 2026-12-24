@@ -134,8 +134,8 @@ public async Task<BookingResultDto> CreateBookingAsync(CreateBookingDto dto)
     var sameDayTurnoverWindow = TimeSpan.FromHours(2);
 
     // Normalize incoming DTO times to strip arbitrary timezone/kind conversions
-    var pIn = new DateTime(dto.CheckIn.Ticks, DateTimeKind.Utc);
-    var pOut = new DateTime(dto.CheckOut.Ticks, DateTimeKind.Utc);
+    var pIn = new DateTime(dto.CheckIn.Ticks, DateTimeKind.Unspecified);
+    var pOut = new DateTime(dto.CheckOut.Ticks, DateTimeKind.Unspecified);
 
     bool isProposedShortStay = pIn.Date == pOut.Date && (pOut - pIn) <= sameDayTurnoverWindow;
 
@@ -194,7 +194,7 @@ public async Task<BookingResultDto> CreateBookingAsync(CreateBookingDto dto)
                     HotelId = hotelId,
                     Phone = validatedPhone,
                     NationalId = "PENDING_ID_SCAN",
-                    DateOfBirth = new DateTime(1990, 1, 1, 0, 0, 0, DateTimeKind.Utc)
+                    DateOfBirth = new DateTime(1990, 1, 1)
                 };
                 await _unitOfWork.Guests.AddAsync(guest);
             }
@@ -240,6 +240,7 @@ public async Task<BookingResultDto> CreateBookingAsync(CreateBookingDto dto)
 
                 var reservationRoom = new ReservationRoom
                 {
+                    HotelId = hotelId,
                     BookingId = booking.Id,
                     RoomId = room.Id,
                     CheckInDate = pIn,   
@@ -280,6 +281,7 @@ public async Task<BookingResultDto> CreateBookingAsync(CreateBookingDto dto)
             // 7. Create Invoice Logs
             var invoice = new Invoice
             {
+                HotelId = hotelId,
                 BookingId = booking.Id,
                 InvoiceDate = DateTime.UtcNow,
                 Subtotal = dto.TotalAmount,
@@ -323,8 +325,9 @@ public async Task<BookingResultDto> CreateBookingAsync(CreateBookingDto dto)
                 InvoiceId = invoice.Id
             };
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            _logger.LogError(ex, "Failed to create booking for hotel {HotelId}.", hotelId);
             await transaction.RollbackAsync();
             throw;
         }
