@@ -2,7 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
-using AutoMapper;
+using MapsterMapper;
 using Hotel.Application.DTOs.Reservation;
 using HotelRestaurant.Application.Services.Interfaces;
 using HotelRestaurant.Core.Interfaces;
@@ -23,6 +23,7 @@ namespace HotelRestaurant.Application.Services.Implementations
         private readonly IMapper _mapper;
 
         private readonly ILogger<ReservationService> _logger;
+        private static readonly TimeSpan SameDayTurnoverWindow = TimeSpan.FromHours(2);
 
         public ReservationService(IUnitOfWork unitOfWork, IMapper mapper, ILogger<ReservationService> logger)
         {
@@ -31,36 +32,188 @@ namespace HotelRestaurant.Application.Services.Implementations
             _logger = logger;
         }
 
+        // private static bool IsRoomConflict(DateTime proposedCheckIn, DateTime proposedCheckOut, DateTime existingCheckIn, DateTime existingCheckOut)
+        // {
+        //     if (proposedCheckOut <= existingCheckIn || proposedCheckIn >= existingCheckOut)
+        //     {
+        //         return false;
+        //     }
+
+        //     var sameDayShortStay = proposedCheckIn.Date == proposedCheckOut.Date
+        //         && existingCheckIn.Date == existingCheckOut.Date
+        //         && proposedCheckIn.Date == existingCheckIn.Date
+        //         && (proposedCheckOut - proposedCheckIn) <= SameDayTurnoverWindow
+        //         && (existingCheckOut - existingCheckIn) <= SameDayTurnoverWindow;
+
+        //     return !sameDayShortStay;
+        // }
+        private static bool IsRoomConflict(DateTime proposedCheckIn, DateTime proposedCheckOut, DateTime existingCheckIn, DateTime existingCheckOut)
+        {
+            // Force all dates to be evaluated uniformly (ignoring offset shifts during comparison)
+            var pIn = proposedCheckIn.ToUniversalTime();
+            var pOut = proposedCheckOut.ToUniversalTime();
+            var eIn = existingCheckIn.ToUniversalTime();
+            var eOut = existingCheckOut.ToUniversalTime();
+
+            TimeSpan cleaningBuffer = TimeSpan.FromMinutes(30);
+
+            // Standard non-overlapping rule + cleaning buffer
+            bool overlaps = pIn < (eOut + cleaningBuffer) && eIn < (pOut + cleaningBuffer);
+
+            return overlaps;
+        }
 
         #region Create Booking Core Logic (Refactored from Controller)
-        public async Task<BookingResultDto> CreateBookingAsync(CreateBookingDto dto)
+
+public async Task<BookingResultDto> CreateBookingAsync(CreateBookingDto dto)
+{
+    if (dto == null) throw new ArgumentNullException(nameof(dto), "Payload cannot be empty.");
+
+    // 1. Process String Fallbacks
+    string validatedFirstName = dto.BillingFirstName.Trim();
+    string validatedLastName = dto.BillingLastName.Trim();
+    string validatedPhone = NormalizeMobile(dto.BillingMobile);
+    if (validatedPhone.Length < 7 || validatedPhone.All(c => c == '0'))
+    {
+        throw new InvalidOperationException("Enter a valid customer mobile number.");
+    }
+
+    if (!dto.SameAsCustomer &&
+        (string.IsNullOrWhiteSpace(dto.PrimaryFirstName) ||
+         string.IsNullOrWhiteSpace(dto.PrimaryLastName) ||
+         string.IsNullOrWhiteSpace(dto.PrimaryMobile)))
+    {
+        throw new InvalidOperationException("Primary guest details are required when they differ from customer details.");
+    }
+
+    var primaryFirstName = dto.SameAsCustomer ? validatedFirstName : dto.PrimaryFirstName.Trim();
+    var primaryLastName = dto.SameAsCustomer ? validatedLastName : dto.PrimaryLastName.Trim();
+    var primaryPhone = dto.SameAsCustomer ? validatedPhone : NormalizeMobile(dto.PrimaryMobile);
+
+    // 2. Resolve selected rooms and ensure the booking belongs to one hotel.
+    if (dto.Rooms == null || dto.Rooms.Count == 0)
+    {
+        throw new InvalidOperationException("Select at least one room for this booking.");
+    }
+
+    var roomsList = await _unitOfWork.Rooms.GetAllAsync();
+    var selectedRooms = new List<Room>();
+    foreach (var roomDto in dto.Rooms)
+    {
+        var matches = roomsList
+            .Where(room => room.RoomNumber.Trim() == roomDto.RoomNo.Trim()
+                && room.RoomTypesId == roomDto.RoomTypeId)
+            .ToList();
+
+        if (matches.Count != 1)
         {
-            if (dto == null) throw new ArgumentNullException(nameof(dto), "Payload cannot be empty.");
+            throw new InvalidOperationException(
+                matches.Count == 0
+                    ? $"Room {roomDto.RoomNo} could not be found."
+                    : $"Room {roomDto.RoomNo} is ambiguous. Refresh the room list and try again.");
+        }
 
-            // 1. Process String Fallbacks
-            string validatedFirstName = string.IsNullOrWhiteSpace(dto.SameAsCustomer ? dto.BillingFirstName : dto.PrimaryFirstName) ? "WalkIn" : (dto.SameAsCustomer ? dto.BillingFirstName : dto.PrimaryFirstName);
-            string validatedLastName = string.IsNullOrWhiteSpace(dto.SameAsCustomer ? dto.BillingLastName : dto.PrimaryLastName) ? "Guest" : (dto.SameAsCustomer ? dto.BillingLastName : dto.PrimaryLastName);
-            string validatedPhone = string.IsNullOrWhiteSpace(dto.SameAsCustomer ? dto.BillingMobile : dto.PrimaryMobile) ? "0000000000" : (dto.SameAsCustomer ? dto.BillingMobile : dto.PrimaryMobile);
+        selectedRooms.Add(matches[0]);
+    }
 
-            // 2. Create the Primary Guest Account Profile (Main Booker/Billing entity)
-            var guest = new Guest
+    if (selectedRooms.Select(room => room.Id).Distinct().Count() != selectedRooms.Count)
+    {
+        throw new InvalidOperationException("A room can only be selected once per booking.");
+    }
+
+    var hotelIds = selectedRooms.Select(room => room.HotelId).Distinct().ToList();
+    if (hotelIds.Count != 1 ||
+        !await _unitOfWork.Hotels.GetAllQueryable().AnyAsync(hotel => hotel.Id == hotelIds[0]))
+    {
+        throw new InvalidOperationException("All selected rooms must belong to the same valid hotel.");
+    }
+
+    var hotelId = hotelIds[0];
+
+    // 3. Pre-check Room Availability across all incoming rooms
+    var sameDayTurnoverWindow = TimeSpan.FromHours(2);
+
+    // Normalize incoming DTO times to strip arbitrary timezone/kind conversions
+    var pIn = new DateTime(dto.CheckIn.Ticks, DateTimeKind.Unspecified);
+    var pOut = new DateTime(dto.CheckOut.Ticks, DateTimeKind.Unspecified);
+
+    bool isProposedShortStay = pIn.Date == pOut.Date && (pOut - pIn) <= sameDayTurnoverWindow;
+
+    for (var roomIndex = 0; roomIndex < dto.Rooms.Count; roomIndex++)
+    {
+        var room = selectedRooms[roomIndex];
+
+        // Fetch active reservations for this room from the DB
+        var activeReservations = await _unitOfWork.ReservationRooms.GetAllQueryable()
+            .Where(x => x.RoomId == room.Id && x.Status != BookingStatus.Cancelled)
+            .ToListAsync();
+
+        bool alreadyBooked = activeReservations.Any(x => 
+        {
+            // Normalize database dates 
+            var eIn = new DateTime(x.CheckInDate.Ticks, DateTimeKind.Unspecified);
+            var eOut = new DateTime(x.CheckOutDate.Ticks, DateTimeKind.Unspecified);
+
+            // 1. If standard overlap calculation isn't intersecting, it's safe!
+            bool standardOverlap = pIn < eOut && eIn < pOut;
+            if (!standardOverlap) return false;
+
+            // 2. Compute if the matched existing stay is a rapid same-day short stay
+            bool isExistingShortStay = eIn.Date == eOut.Date && (eOut - eIn) <= sameDayTurnoverWindow;
+            
+            // If they are consecutive same-day short stays, check if they cleanly clear each other out
+            if (isProposedShortStay && isExistingShortStay && pIn.Date == eIn.Date)
             {
-                FirstName = validatedFirstName,
-                LastName = validatedLastName,
-                Phone = validatedPhone,
-                Email = string.IsNullOrWhiteSpace(dto.Email) ? "no-email@hotel.com" : dto.Email,
-                Address = string.IsNullOrWhiteSpace(dto.BillingAddress) ? "Not Provided" : dto.BillingAddress,
-                NationalId = "PENDING_ID_SCAN",
-                DateOfBirth = new DateTime(1990, 1, 1)
-            };
+                bool safeRotation = pOut <= eIn || pIn >= eOut;
+                if (safeRotation) return false; // Allowed change window, not a real collision
+            }
 
-            await _unitOfWork.Guests.AddAsync(guest);
+            // Otherwise, standard intersection means it is blocked!
+            return true;
+        });
+
+        if (alreadyBooked)
+        {
+            throw new InvalidOperationException($"Room {room.RoomNumber} is already booked for selected dates.");
+        }
+    }
+
+    // 4. Open explicit Transaction block to isolate persistence operations safely
+    using (Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction transaction = await _unitOfWork.BeginTransactionAsync())
+    {
+        try
+        {
+            // 4. Create the Primary Guest Account Profile
+            var guest = await _unitOfWork.Guests.GetAllQueryable()
+                .FirstOrDefaultAsync(g => g.HotelId == hotelId && g.Phone == validatedPhone);
+
+            if (guest == null)
+            {
+                guest = new Guest
+                {
+                    HotelId = hotelId,
+                    Phone = validatedPhone,
+                    NationalId = "PENDING_ID_SCAN",
+                    DateOfBirth = new DateTime(1990, 1, 1, 0, 0, 0, DateTimeKind.Utc)
+                };
+                await _unitOfWork.Guests.AddAsync(guest);
+            }
+
+            guest.Title = dto.BillingTitle?.Trim() ?? string.Empty;
+            guest.FirstName = validatedFirstName;
+            guest.LastName = validatedLastName;
+            guest.Phone = validatedPhone;
+            guest.Email = dto.Email?.Trim() ?? string.Empty;
+            guest.Address = dto.BillingAddress?.Trim() ?? string.Empty;
+            guest.Gstin = dto.Gstin?.Trim() ?? string.Empty;
+            guest.Nationality = dto.Nationality?.Trim() ?? "Indian";
             await _unitOfWork.SaveChangesAsync();
 
-            // 3. Create Booking Container
+            // 5. Create Booking Container
             var bookingNumber = $"RES-{DateTime.Now:yyyyMMddHHmmss}";
             var booking = new Booking
             {
+                HotelId = hotelId,
                 BookingNumber = bookingNumber,
                 GuestId = guest.Id,
                 BookingDate = DateTime.UtcNow,
@@ -78,31 +231,19 @@ namespace HotelRestaurant.Application.Services.Implementations
             await _unitOfWork.Bookings.AddAsync(booking);
             await _unitOfWork.SaveChangesAsync();
 
-            // 4. Create Reservation Rooms & Seed Initial BookingGuests Entries
-            var roomsList = await _unitOfWork.Rooms.GetAllAsync();
-            foreach (var roomDto in dto.Rooms)
+            // 6. Allocate Rooms & Seed Occupant Profiles
+            int roomCounter = 0;
+            for (var roomIndex = 0; roomIndex < dto.Rooms.Count; roomIndex++)
             {
-                var room = roomsList.FirstOrDefault(r => r.RoomNumber.Trim() == roomDto.RoomNo.Trim());
-                if (room == null) continue;
-
-                // Check Room Availability State
-                var alreadyBooked = await _unitOfWork.ReservationRooms.GetAllQueryable()
-                    .AnyAsync(x => x.RoomId == room.Id
-                              && dto.CheckIn < x.CheckOutDate
-                              && dto.CheckOut > x.CheckInDate
-                              && x.Status != BookingStatus.Cancelled);
-
-                if (alreadyBooked)
-                {
-                    throw new InvalidOperationException($"Room {room.RoomNumber} is already booked for selected dates.");
-                }
+                var roomDto = dto.Rooms[roomIndex];
+                var room = selectedRooms[roomIndex];
 
                 var reservationRoom = new ReservationRoom
                 {
                     BookingId = booking.Id,
                     RoomId = room.Id,
-                    CheckInDate = dto.CheckIn,
-                    CheckOutDate = dto.CheckOut,
+                    CheckInDate = pIn,   
+                    CheckOutDate = pOut, 
                     Adults = roomDto.Adults,
                     Children = roomDto.Children,
                     RoomAmount = roomDto.TotalAmount,
@@ -114,28 +255,29 @@ namespace HotelRestaurant.Application.Services.Implementations
                 await _unitOfWork.ReservationRooms.AddAsync(reservationRoom);
                 room.Status = RoomStatus.Reserved;
 
-                // CRITICAL ADDITION: Create occupant profile tracking records for EVERY single room allocated
                 var initialOccupantRow = new BookingGuest
                 {
                     BookingId = booking.Id,
                     RoomNo = roomDto.RoomNo.Trim(),
-                    Title = "Mr.",
-                    FirstName = validatedFirstName,  // Defaults to Rahul for room 101 AND 102
-                    LastName = validatedLastName,
-                    Mobile = validatedPhone,
+                    Title = dto.SameAsCustomer ? dto.BillingTitle : dto.PrimaryTitle,
+                    FirstName = primaryFirstName,
+                    LastName = primaryLastName,
+                    Mobile = primaryPhone,
                     Gender = "Male",
                     Age = null,
-                    IdType = "Aadhar Card",
+                    IdType = "[Identity Type Redacted]",
                     IdNumber = "",
-                    IsPrimary = (booking.ReservationRooms.Count == 0), // true only for the first room item processed
+                    IsPrimary = (roomCounter == 0),
                     UpdatedAt = DateTime.UtcNow
                 };
+                
                 await _unitOfWork.BookingGuests.AddAsync(initialOccupantRow);
+                roomCounter++;
             }
 
             await _unitOfWork.SaveChangesAsync();
 
-            // 5. Create Invoice Log Context
+            // 7. Create Invoice Logs
             var invoice = new Invoice
             {
                 BookingId = booking.Id,
@@ -151,13 +293,14 @@ namespace HotelRestaurant.Application.Services.Implementations
             await _unitOfWork.Invoices.AddAsync(invoice);
             await _unitOfWork.SaveChangesAsync();
 
-            // If advance payment exists, create a Payment record linked to the invoice
+            // 8. Handle Optional Advance Payments
             if (dto.AdvanceAmount > 0)
             {
                 var payment = new HotelRestaurant.Core.Entities.Payment
                 {
                     BookingId = booking.Id,
                     InvoiceId = invoice.Id,
+                    HotelId = hotelId,
                     Amount = dto.AdvanceAmount,
                     Method = Enum.TryParse<PaymentMethod>(dto.PaymentMode, out var pm) ? pm : PaymentMethod.Cash,
                     PaymentDate = DateTime.UtcNow,
@@ -165,9 +308,11 @@ namespace HotelRestaurant.Application.Services.Implementations
                     Remarks = dto.AdvanceRemarks ?? "Advance payment"
                 };
 
-                await _unitOfWork.Payments.AddAsync(payment);
+                booking.Payments.Add(payment);
                 await _unitOfWork.SaveChangesAsync();
             }
+
+            await transaction.CommitAsync();
 
             return new BookingResultDto
             {
@@ -178,6 +323,19 @@ namespace HotelRestaurant.Application.Services.Implementations
                 InvoiceId = invoice.Id
             };
         }
+        catch (Exception)
+        {
+            await transaction.RollbackAsync();
+            throw;
+        }
+    }
+}
+
+    private static string NormalizeMobile(string? mobile)
+    {
+        return new string((mobile ?? string.Empty).Where(char.IsDigit).ToArray());
+    }
+
         #endregion
 
         #region Update Specific Room Occupants List
@@ -263,7 +421,7 @@ namespace HotelRestaurant.Application.Services.Implementations
         #endregion
         #region   CheckIn List N
         public async Task<List<CheckInListDto>>
-            GetCheckInListAsync()
+            GetCheckInListAsync(string? searchTerm = null)
         {
             var bookings =
                 await _unitOfWork.Bookings
@@ -279,50 +437,59 @@ namespace HotelRestaurant.Application.Services.Implementations
 
                 .ToListAsync();
 
-            return bookings.SelectMany(b =>
-                b.ReservationRooms.Select(r => new CheckInListDto
-                {
-                    ReservationId = r.Id,
+            var normalizedSearch = searchTerm?.Trim().ToLowerInvariant();
 
-                    BookingNumber = b.BookingNumber,
+            return bookings
+                .SelectMany(b =>
+                    b.ReservationRooms.Select(r => new CheckInListDto
+                    {
+                        ReservationId = r.Id,
 
-                    CustomerName =
-                        $"{b.Guest?.FirstName ?? string.Empty} {b.Guest?.LastName ?? string.Empty}".Trim(),
+                        BookingId = b.Id,
 
-                    GuestName =
-                        $"{b.Guest?.FirstName ?? string.Empty} {b.Guest?.LastName ?? string.Empty}".Trim(),
+                        BookingNumber = b.BookingNumber,
 
-                    RoomNo =
-                        r.Room?.RoomNumber ?? string.Empty,
+                        CustomerName =
+                            $"{b.Guest?.FirstName ?? string.Empty} {b.Guest?.LastName ?? string.Empty}".Trim(),
 
-                    RoomType =
-                        r.Room?.RoomTypes?.Name ?? string.Empty,
+                        GuestName =
+                            $"{b.Guest?.FirstName ?? string.Empty} {b.Guest?.LastName ?? string.Empty}".Trim(),
 
-                    MealPlan =
-                        ExtractMealPlan(r.Notes),
+                        RoomNo =
+                            r.Room?.RoomNumber ?? string.Empty,
 
-                    Pax =
-                        r.Pax,
+                        RoomType =
+                            r.Room?.RoomTypes?.Name ?? string.Empty,
 
-                    Mobile =
-                        b.Guest?.Phone ?? string.Empty,
+                        MealPlan =
+                            ExtractMealPlan(r.Notes),
 
-                    PaidAmount =
-                        b.Invoices.Sum(i => i.PaidAmount),
+                        Pax =
+                            r.Pax,
 
-                    DueAmount =
-                        b.Invoices.Sum(i => i.DueAmount),
+                        Mobile =
+                            b.Guest?.Phone ?? string.Empty,
 
-                    CheckInDate =
-                        r.CheckInDate,
+                        PaidAmount =
+                            b.Invoices.Sum(i => i.PaidAmount),
 
-                    CheckOutDate =
-                        r.CheckOutDate,
+                        DueAmount =
+                            b.Invoices.Sum(i => i.DueAmount),
 
-                    BookingStatus =
-                        r.Status.ToString()
-                })
-            ).ToList();
+                        CheckInDate =
+                            r.CheckInDate,
+
+                        CheckOutDate =
+                            r.CheckOutDate,
+
+                        BookingStatus =
+                            r.Status.ToString()
+                    }))
+                .Where(item => string.IsNullOrEmpty(normalizedSearch)
+                    || item.BookingNumber.ToLowerInvariant().Contains(normalizedSearch)
+                    || item.GuestName.ToLowerInvariant().Contains(normalizedSearch)
+                    || item.RoomNo.ToLowerInvariant().Contains(normalizedSearch))
+                .ToList();
         }
         #endregion
 
@@ -438,6 +605,7 @@ namespace HotelRestaurant.Application.Services.Implementations
             var booking = await _unitOfWork.Bookings
                 .GetAllQueryable()
                 .Include(x => x.ReservationRooms)
+                    .ThenInclude(x => x.Room)
                 .FirstOrDefaultAsync(x => x.Id == bookingId);
 
             if (booking == null)
@@ -464,16 +632,125 @@ namespace HotelRestaurant.Application.Services.Implementations
         }
         #endregion
 
+        #region CheckOutBookingAsync
+        public async Task<bool> CheckOutBookingAsync(int bookingId, string paymentMode, decimal subtotal, decimal additionalCharges, decimal adjustmentAmount)
+        {
+            var booking = await _unitOfWork.Bookings
+                .GetAllQueryable()
+                .Include(x => x.ReservationRooms)
+                    .ThenInclude(room => room.Room)
+                .FirstOrDefaultAsync(x => x.Id == bookingId);
+
+            if (booking == null)
+            {
+                var reservationRoom = await _unitOfWork.ReservationRooms.GetAllQueryable()
+                    .Include(x => x.Booking)
+                    .Include(x => x.Booking!.ReservationRooms)
+                    .FirstOrDefaultAsync(x => x.Id == bookingId);
+
+                if (reservationRoom == null || reservationRoom.Booking == null)
+                    return false;
+
+                booking = reservationRoom.Booking;
+                await _unitOfWork.ReservationRooms.GetAllQueryable()
+                    .Where(x => x.BookingId == booking.Id)
+                    .Include(x => x.Room)
+                    .LoadAsync();
+            }
+
+            var roomHotelIds = booking.ReservationRooms
+                .Where(room => room.Room != null)
+                .Select(room => room.Room!.HotelId)
+                .Distinct()
+                .ToList();
+
+            if (roomHotelIds.Count > 1)
+            {
+                throw new InvalidOperationException("A booking cannot contain rooms from multiple hotels.");
+            }
+
+            var paymentHotelId = roomHotelIds.SingleOrDefault();
+            if (paymentHotelId <= 0)
+            {
+                paymentHotelId = booking.HotelId;
+            }
+
+            if (paymentHotelId <= 0 ||
+                !await _unitOfWork.Hotels.GetAllQueryable().AnyAsync(hotel => hotel.Id == paymentHotelId))
+            {
+                throw new InvalidOperationException("This booking is not associated with a valid hotel and cannot be checked out.");
+            }
+
+            booking.HotelId = paymentHotelId;
+            booking.Status = BookingStatus.CheckedOut;
+
+            foreach (var room in booking.ReservationRooms)
+            {
+                room.Status = BookingStatus.CheckedOut;
+
+                var roomEntity = await _unitOfWork.Rooms
+                    .GetByIdAsync(room.RoomId);
+
+                if (roomEntity != null)
+                {
+                    roomEntity.Status = RoomStatus.Available;
+                }
+            }
+
+            var payment = new HotelRestaurant.Core.Entities.Payment
+            {
+                HotelId = paymentHotelId,
+                BookingId = booking.Id,
+                Amount = subtotal + additionalCharges + adjustmentAmount,
+                Method = Enum.TryParse<PaymentMethod>(paymentMode, true, out var pm) ? pm : PaymentMethod.Cash,
+                PaymentDate = DateTime.UtcNow,
+                ReceiptNo = $"REC-CHKOUT-{booking.Id}-{DateTime.UtcNow:yyyyMMddHHmmss}",
+                Remarks = "Checkout payment"
+            };
+
+            booking.Payments.Add(payment);
+
+            await _unitOfWork.SaveChangesAsync();
+
+            return true;
+        }
+        #endregion
+
         #region 
         public async Task<object?> GetBookingByIdAsync(int bookingId)
         {
             var booking = await _unitOfWork.Bookings
                 .GetAllQueryable()
                 .Include(x => x.Guest)
+                .Include(x => x.Invoices)
                 .Include(x => x.ReservationRooms)
                     .ThenInclude(x => x.Room)
                         .ThenInclude(x => x.RoomTypes!)
                 .FirstOrDefaultAsync(x => x.Id == bookingId);
+
+            if (booking == null)
+            {
+                var reservationRoom = await _unitOfWork.ReservationRooms
+                    .GetAllQueryable()
+                    .Include(x => x.Booking)
+                        .ThenInclude(b => b.Guest)
+                    .Include(x => x.Booking)
+                        .ThenInclude(b => b.Invoices)
+                    .Include(x => x.Booking)
+                        .ThenInclude(b => b.ReservationRooms)
+                            .ThenInclude(rr => rr.Room)
+                                .ThenInclude(r => r.RoomTypes!)
+                    .FirstOrDefaultAsync(x => x.Id == bookingId);
+
+                booking = reservationRoom?.Booking;
+            }
+
+            if (booking == null)
+                return null;
+
+            var invoice = booking.Invoices
+                .OrderByDescending(x => x.Id)
+                .FirstOrDefault();
 
             if (booking == null)
                 return null;
@@ -509,6 +786,26 @@ namespace HotelRestaurant.Application.Services.Implementations
                         .Select(x => x.Room?.RoomTypes?.Name)
                         .Where(name => !string.IsNullOrEmpty(name))
                         .Distinct()),
+
+                bookingCharge = invoice?.Subtotal ?? 0,
+                gstAmount = invoice?.Tax ?? 0,
+                grandTotal = invoice?.Total ?? booking.TotalAmount,
+                advanceAmount = invoice?.PaidAmount ?? 0,
+                balanceDue = invoice?.DueAmount ?? Math.Max(booking.TotalAmount - (invoice?.PaidAmount ?? 0), 0),
+
+                rooms = booking.ReservationRooms.Select(x => new
+                {
+                    reservationRoomId = x.Id,
+                    roomId = x.RoomId,
+                    roomNo = x.Room?.RoomNumber ?? string.Empty,
+                    roomTypeName = x.Room?.RoomTypes?.Name ?? string.Empty,
+                    mealPlan = x.MealPlan ?? string.Empty,
+                    checkIn = x.CheckInDate,
+                    checkOut = x.CheckOutDate,
+                    roomAmount = x.RoomAmount,
+                    totalAmount = x.RoomAmount,
+                    rentPerNight = x.RentPerNight
+                }).ToList(),
 
                 totalAmount = booking.TotalAmount,
 
