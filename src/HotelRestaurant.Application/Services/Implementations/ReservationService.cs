@@ -194,7 +194,7 @@ public async Task<BookingResultDto> CreateBookingAsync(CreateBookingDto dto)
                     HotelId = hotelId,
                     Phone = validatedPhone,
                     NationalId = "PENDING_ID_SCAN",
-                    DateOfBirth = new DateTime(1990, 1, 1)
+                    DateOfBirth = new DateTime(1990, 1, 1, 0, 0, 0, DateTimeKind.Utc)
                 };
                 await _unitOfWork.Guests.AddAsync(guest);
             }
